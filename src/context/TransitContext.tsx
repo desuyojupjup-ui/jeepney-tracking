@@ -41,6 +41,7 @@ interface TransitContextType {
   onlineCommuters: OnlineCommuterPresence[];
   upsertCommuterPresence: (presence: OnlineCommuterPresence) => void;
   removeCommuterPresence: (commuterId: string) => void;
+  claimDriverUnit: (unitId: string | null) => void;
   
   // Fleet mutations
   addJeepney: (newUnit: Jeepney) => void;
@@ -84,13 +85,12 @@ const STORAGE_TRIPS = 'jeeptrack_completed_trips_v3';
 const STORAGE_FARE_CONFIG = 'jeeptrack_fare_config_v1';
 const STORAGE_ROUTE_STOPS = 'jeeptrack_route_stops_v2';
 const STORAGE_ONLINE_COMMUTERS = 'jeeptrack_online_commuters_v1';
-const DRIVER_SESSION_KEY = 'jeeptrack_driver_session';
 const COMMUTER_SESSION_KEY = 'jeeptrack_commuter_session';
 
 // Shared live fleet relay (Vite dev/preview middleware or Vercel /api function)
 const LIVE_FLEET_ENDPOINT = '/api/live-fleet';
-const LIVE_PULL_INTERVAL_MS = 2000;
-const LIVE_HEARTBEAT_MS = 15000;
+const LIVE_PULL_INTERVAL_MS = 1500;
+const LIVE_HEARTBEAT_MS = 4000;
 const LIVE_STALE_MS = 90000;
 
 export const DEFAULT_FARE_CONFIG: FareConfig = {
@@ -489,13 +489,9 @@ export const TransitProvider: React.FC<{ children: React.ReactNode }> = ({ child
   }, [trips]);
 
   // ---------------------------------------------------------------------------
-  // CROSS-BROWSER / CROSS-DEVICE LIVE FLEET RELAY
-  // localStorage + BroadcastChannel only sync tabs of the SAME browser.
-  // A driver on Edge/phone and a student on Chrome need a shared server relay.
+  // CROSS-BROWSER / CROSS-DEVICE LIVE FLEET & COMMUTER RELAY
   // ---------------------------------------------------------------------------
-  const lastSyncedJsonRef = useRef<Record<string, string>>({});
-  const lastRemoteTsRef = useRef<Record<string, number>>({});
-  const relayReadyRef = useRef<boolean>(false);
+  const activeDriverUnitIdRef = useRef<string | null>(null);
   const pendingPushRef = useRef<Record<string, Jeepney>>({});
   const pendingCommuterPushRef = useRef<Record<string, OnlineCommuterPresence>>({});
   const pushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -516,25 +512,6 @@ export const TransitProvider: React.FC<{ children: React.ReactNode }> = ({ child
     }
   };
 
-  // Jeepney owned by the driver logged in on THIS browser (publishes heartbeats)
-  const getOwnedJeepneyId = (): string | null => {
-    try {
-      const raw = localStorage.getItem(DRIVER_SESSION_KEY);
-      if (!raw) return null;
-      const drv = JSON.parse(raw);
-      if (!drv) return null;
-      if (drv.assignedJeepneyId) return drv.assignedJeepneyId;
-      const match = jeepneysRef.current.find(
-        (j) =>
-          j.assignedDriverId === drv.id ||
-          (j.driverName && drv.fullName && j.driverName.toLowerCase() === String(drv.fullName).toLowerCase())
-      );
-      return match?.id || null;
-    } catch {
-      return null;
-    }
-  };
-
   const flushPush = useCallback(() => {
     pushTimerRef.current = null;
     const units = Object.values(pendingPushRef.current);
@@ -542,12 +519,28 @@ export const TransitProvider: React.FC<{ children: React.ReactNode }> = ({ child
     pendingPushRef.current = {};
     pendingCommuterPushRef.current = {};
     if (units.length === 0 && commuters.length === 0) return;
+
     fetch(LIVE_FLEET_ENDPOINT, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
+      cache: 'no-store',
       body: JSON.stringify({ units, commuters }),
-      keepalive: true,
-    }).catch(() => {});
+    })
+      .then((res) => {
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      })
+      .catch(() => {
+        // Re-queue failed updates for retry on transient mobile network errors
+        units.forEach((u) => {
+          if (!pendingPushRef.current[u.id]) pendingPushRef.current[u.id] = u;
+        });
+        commuters.forEach((c) => {
+          if (!pendingCommuterPushRef.current[c.id]) pendingCommuterPushRef.current[c.id] = c;
+        });
+        if (!pushTimerRef.current) {
+          pushTimerRef.current = setTimeout(flushPush, 1200);
+        }
+      });
   }, []);
 
   const queuePush = useCallback((units: Jeepney[]) => {
@@ -555,7 +548,7 @@ export const TransitProvider: React.FC<{ children: React.ReactNode }> = ({ child
       pendingPushRef.current[u.id] = u;
     });
     if (!pushTimerRef.current) {
-      pushTimerRef.current = setTimeout(flushPush, 250);
+      pushTimerRef.current = setTimeout(flushPush, 200);
     }
   }, [flushPush]);
 
@@ -564,9 +557,17 @@ export const TransitProvider: React.FC<{ children: React.ReactNode }> = ({ child
       pendingCommuterPushRef.current[c.id] = c;
     });
     if (!pushTimerRef.current) {
-      pushTimerRef.current = setTimeout(flushPush, 250);
+      pushTimerRef.current = setTimeout(flushPush, 200);
     }
   }, [flushPush]);
+
+  const claimDriverUnit = useCallback((unitId: string | null) => {
+    activeDriverUnitIdRef.current = unitId;
+    if (unitId) {
+      const unit = jeepneysRef.current.find((j) => j.id === unitId);
+      if (unit) queuePush([unit]);
+    }
+  }, [queuePush]);
 
   const upsertCommuterPresence = useCallback((presence: OnlineCommuterPresence) => {
     const entry: OnlineCommuterPresence = {
@@ -611,13 +612,14 @@ export const TransitProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
     const pull = async () => {
       try {
-        const res = await fetch(LIVE_FLEET_ENDPOINT, { cache: 'no-store' });
+        const res = await fetch(`${LIVE_FLEET_ENDPOINT}?t=${Date.now()}`, { cache: 'no-store' });
         if (!res.ok) return;
         const data = await res.json();
         if (cancelled || !data || !Array.isArray(data.units)) return;
 
         const serverTime = Number(data.serverTime) || Date.now();
-        const ownedId = getOwnedJeepneyId();
+        // ONLY a tab actively running DriverConsoleView owns its assigned jeepney
+        const ownedId = activeDriverUnitIdRef.current;
         const remoteById: Record<string, { unit: Jeepney; updatedAt: number }> = {};
         data.units.forEach((entry: any) => {
           if (entry?.unit?.id) remoteById[entry.unit.id] = { unit: entry.unit, updatedAt: Number(entry.updatedAt) || 0 };
@@ -628,32 +630,28 @@ export const TransitProvider: React.FC<{ children: React.ReactNode }> = ({ child
         const next: Jeepney[] = current.map((local) => {
           const remote = remoteById[local.id];
           if (local.id === ownedId) {
-            // This browser is the source of truth for its own driver's unit
+            // This Driver Console tab is the authoritative source of truth for its unit
+            return local;
+          }
+          if (pendingPushRef.current[local.id]) {
             return local;
           }
           if (!remote) {
             // Unknown to the relay => no live driver is broadcasting it
-            if ((local.status !== 'offline' || local.driverShiftStatus === 'on_break') && !pendingPushRef.current[local.id]) {
+            if (local.status !== 'offline' || local.driverShiftStatus === 'on_break') {
               changed = true;
-              const offlineUnit: Jeepney = {
+              return {
                 ...local,
                 status: 'offline',
                 driverShiftStatus: 'off_duty',
                 speedKmh: 0,
                 lastGpsUpdate: 'Offline',
               };
-              lastSyncedJsonRef.current[local.id] = JSON.stringify(offlineUnit);
-              return offlineUnit;
             }
             return local;
           }
 
           const isStale = serverTime - remote.updatedAt > LIVE_STALE_MS;
-          const isNewRemote = remote.updatedAt > (lastRemoteTsRef.current[local.id] || 0);
-          const hasPendingLocal = Boolean(pendingPushRef.current[local.id]);
-          if (hasPendingLocal) return local;
-          if (!isNewRemote && !(isStale && (local.status !== 'offline' || local.driverShiftStatus === 'on_break'))) return local;
-
           let incoming: Jeepney = remote.unit;
           if (isStale && (incoming.status !== 'offline' || incoming.driverShiftStatus === 'on_break')) {
             incoming = {
@@ -664,14 +662,11 @@ export const TransitProvider: React.FC<{ children: React.ReactNode }> = ({ child
               lastGpsUpdate: 'Offline',
             };
           }
-          const incomingJson = JSON.stringify(incoming);
-          lastRemoteTsRef.current[local.id] = remote.updatedAt;
-          if (incomingJson !== JSON.stringify(local)) {
+
+          if (JSON.stringify(incoming) !== JSON.stringify(local)) {
             changed = true;
-            lastSyncedJsonRef.current[local.id] = incomingJson;
             return incoming;
           }
-          lastSyncedJsonRef.current[local.id] = incomingJson;
           return local;
         });
 
@@ -682,22 +677,15 @@ export const TransitProvider: React.FC<{ children: React.ReactNode }> = ({ child
             const incoming: Jeepney = isStale && (unit.status !== 'offline' || unit.driverShiftStatus === 'on_break')
               ? { ...unit, status: 'offline', driverShiftStatus: 'off_duty', speedKmh: 0, lastGpsUpdate: 'Offline' }
               : unit;
-            lastSyncedJsonRef.current[unit.id] = JSON.stringify(incoming);
-            lastRemoteTsRef.current[unit.id] = updatedAt;
             next.push(incoming);
             changed = true;
           }
         });
 
-        if (!relayReadyRef.current) {
-          // Baseline: only changes made AFTER first sync get published
-          next.forEach((j) => {
-            if (j.id !== ownedId) lastSyncedJsonRef.current[j.id] = JSON.stringify(j);
-          });
-          relayReadyRef.current = true;
-        }
-
         if (changed) {
+          try {
+            localStorage.setItem(STORAGE_JEEPNEYS, JSON.stringify(next));
+          } catch {}
           setJeepneys(next);
         }
 
@@ -748,21 +736,10 @@ export const TransitProvider: React.FC<{ children: React.ReactNode }> = ({ child
     };
   }, []);
 
-  // Publish local fleet changes (driver status, GPS, passengers, admin edits)
-  useEffect(() => {
-    if (!relayReadyRef.current) return;
-    const changedUnits = jeepneys.filter((j) => lastSyncedJsonRef.current[j.id] !== JSON.stringify(j));
-    if (changedUnits.length === 0) return;
-    changedUnits.forEach((j) => {
-      lastSyncedJsonRef.current[j.id] = JSON.stringify(j);
-    });
-    queuePush(changedUnits);
-  }, [jeepneys, queuePush]);
-
-  // Driver & Commuter heartbeat: keep this browser's active session marked as live
+  // Driver & Commuter heartbeat: keep THIS tab's active driver/commuter marked live and synced
   useEffect(() => {
     const beat = () => {
-      const ownedId = getOwnedJeepneyId();
+      const ownedId = activeDriverUnitIdRef.current;
       if (ownedId) {
         const unit = jeepneysRef.current.find((j) => j.id === ownedId);
         if (unit) queuePush([unit]);
@@ -858,21 +835,31 @@ export const TransitProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const addJeepney = (newUnit: Jeepney) => {
     setJeepneys((prev) => {
       const next = [newUnit, ...prev];
-      channelRef.current?.postMessage({ type: 'SYNC_FLEET', payload: next });
-      return next;
-    });
-  };
-
-  const updateJeepney = useCallback((id: string, updates: Partial<Jeepney>) => {
-    setJeepneys((prev) => {
-      const next = prev.map((j) => (j.id === id ? { ...j, ...updates } : j));
       try {
         localStorage.setItem(STORAGE_JEEPNEYS, JSON.stringify(next));
       } catch (e) {}
       channelRef.current?.postMessage({ type: 'SYNC_FLEET', payload: next });
       return next;
     });
-  }, []);
+    queuePush([newUnit]);
+  };
+
+  const updateJeepney = useCallback((id: string, updates: Partial<Jeepney>) => {
+    setJeepneys((prev) => {
+      let updatedUnit: Jeepney | null = null;
+      const next = prev.map((j) => {
+        if (j.id !== id) return j;
+        updatedUnit = { ...j, ...updates };
+        return updatedUnit;
+      });
+      try {
+        localStorage.setItem(STORAGE_JEEPNEYS, JSON.stringify(next));
+      } catch (e) {}
+      channelRef.current?.postMessage({ type: 'SYNC_FLEET', payload: next });
+      if (updatedUnit) queuePush([updatedUnit]);
+      return next;
+    });
+  }, [queuePush]);
 
   const deleteJeepney = (id: string) => {
     setJeepneys((prev) => {
@@ -887,20 +874,23 @@ export const TransitProvider: React.FC<{ children: React.ReactNode }> = ({ child
       const target = prev.find(j => j.id === id);
       if (!target) return prev;
       const validCount = Math.max(0, Math.min(target.capacity, count));
-      const next = prev.map(j => j.id === id ? { ...j, currentPassengers: validCount } : j);
+      const updatedUnit: Jeepney = { ...target, currentPassengers: validCount };
+      const next = prev.map(j => j.id === id ? updatedUnit : j);
       try {
         localStorage.setItem(STORAGE_JEEPNEYS, JSON.stringify(next));
       } catch (e) {}
       channelRef.current?.postMessage({ type: 'SYNC_FLEET', payload: next });
+      queuePush([updatedUnit]);
       return next;
     });
   };
 
   const updateJeepneyLocation = useCallback((id: string, lat: number, lng: number, speed = 25, heading = 0, accuracy = 4.0) => {
     setJeepneys((prev) => {
+      let updatedUnit: Jeepney | null = null;
       const next = prev.map(j => {
         if (j.id !== id) return j;
-        return {
+        updatedUnit = {
           ...j,
           currentLat: lat,
           currentLng: lng,
@@ -909,14 +899,16 @@ export const TransitProvider: React.FC<{ children: React.ReactNode }> = ({ child
           accuracyMeters: accuracy,
           lastGpsUpdate: 'Just now',
         };
+        return updatedUnit;
       });
       try {
         localStorage.setItem(STORAGE_JEEPNEYS, JSON.stringify(next));
       } catch (e) {}
       channelRef.current?.postMessage({ type: 'SYNC_FLEET', payload: next });
+      if (updatedUnit) queuePush([updatedUnit]);
       return next;
     });
-  }, []);
+  }, [queuePush]);
 
   // ---------------------------------------------------------------------------
   // TRIP WORKFLOW (Driver In-Cab Console)
@@ -995,6 +987,8 @@ export const TransitProvider: React.FC<{ children: React.ReactNode }> = ({ child
         localStorage.setItem(STORAGE_JEEPNEYS, JSON.stringify(next));
       } catch (e) {}
       channelRef.current?.postMessage({ type: 'SYNC_FLEET', payload: next });
+      const updatedUnit = next.find(j => j.id === jeepneyId);
+      if (updatedUnit) queuePush([updatedUnit]);
       return next;
     });
   };
@@ -1068,6 +1062,8 @@ export const TransitProvider: React.FC<{ children: React.ReactNode }> = ({ child
         localStorage.setItem(STORAGE_JEEPNEYS, JSON.stringify(next));
       } catch (e) {}
       channelRef.current?.postMessage({ type: 'SYNC_FLEET', payload: next });
+      const updatedUnit = next.find(j => j.id === jeepneyId);
+      if (updatedUnit) queuePush([updatedUnit]);
       return next;
     });
   };
@@ -1295,6 +1291,7 @@ export const TransitProvider: React.FC<{ children: React.ReactNode }> = ({ child
         onlineCommuters,
         upsertCommuterPresence,
         removeCommuterPresence,
+        claimDriverUnit,
         addJeepney,
         updateJeepney,
         deleteJeepney,

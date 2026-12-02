@@ -20,7 +20,8 @@ function liveFleetRelay(): Plugin {
     if (!req.url || !req.url.startsWith('/api/live-fleet')) return next()
 
     res.setHeader('Content-Type', 'application/json')
-    res.setHeader('Cache-Control', 'no-store')
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0')
+    res.setHeader('Pragma', 'no-cache')
 
     if (req.method === 'GET') {
       res.end(

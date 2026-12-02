@@ -43,6 +43,7 @@ export const DriverConsoleView: React.FC<DriverConsoleViewProps> = ({
   const { 
     jeepneys, 
     onlineCommuters,
+    claimDriverUnit,
     updateJeepney,
     updateJeepneyPassengers, 
     startTrip, 
@@ -184,9 +185,18 @@ export const DriverConsoleView: React.FC<DriverConsoleViewProps> = ({
     }
   };
 
+  // Mark THIS tab as the authoritative live GPS publisher for this driver's jeepney
+  useEffect(() => {
+    claimDriverUnit(activeJeepney.id);
+    return () => {
+      claimDriverUnit(null);
+    };
+  }, [activeJeepney.id, claimDriverUnit]);
+
   // Refs for real GPS heading and movement tracking
   const latestHeadingRef = useRef<number>(activeJeepney.heading || 182);
   const lastGpsFixRef = useRef<[number, number] | null>(null);
+  const lastGpsTimeRef = useRef<number>(0);
 
   useEffect(() => {
     if (typeof activeJeepney.heading === 'number') {
@@ -292,21 +302,33 @@ export const DriverConsoleView: React.FC<DriverConsoleViewProps> = ({
     const watchId = navigator.geolocation.watchPosition(
       (position) => {
         const { latitude, longitude, speed, heading, accuracy } = position.coords;
-        const speedKmh = speed !== null && !isNaN(speed) && speed > 0.3 ? Math.round(speed * 3.6) : 0;
+        const nowMs = Date.now();
         const roundedAcc = Math.round(accuracy);
 
-        // Derive heading from movement vector if hardware compass heading is unavailable
+        // Derive heading & fallback speed from movement vector when hardware sensors report null
         let resolvedHeading = latestHeadingRef.current;
-        if (heading !== null && !isNaN(heading)) {
-          resolvedHeading = heading;
-        } else if (lastGpsFixRef.current) {
+        let speedKmh = speed !== null && !isNaN(speed) && speed > 0.3 ? Math.round(speed * 3.6) : 0;
+
+        if (lastGpsFixRef.current) {
           const movedKm = getDistanceKm(lastGpsFixRef.current, [latitude, longitude]);
-          if (movedKm > 0.003) {
+          const dtSec = lastGpsTimeRef.current ? (nowMs - lastGpsTimeRef.current) / 1000 : 0;
+          if (heading !== null && !isNaN(heading)) {
+            resolvedHeading = heading;
+          } else if (movedKm > 0.003) {
             resolvedHeading = Math.round(calculateBearing(lastGpsFixRef.current, [latitude, longitude]));
           }
+          if (speedKmh === 0 && (speed === null || isNaN(speed)) && movedKm > 0.004 && dtSec >= 0.5 && dtSec <= 15) {
+            const derived = Math.round(movedKm / (dtSec / 3600));
+            if (derived >= 2 && derived <= 90) {
+              speedKmh = derived;
+            }
+          }
+        } else if (heading !== null && !isNaN(heading)) {
+          resolvedHeading = heading;
         }
 
         lastGpsFixRef.current = [latitude, longitude];
+        lastGpsTimeRef.current = nowMs;
         latestHeadingRef.current = resolvedHeading;
         setGpsStatus('locked');
         setGpsAccuracy(roundedAcc);

@@ -49,39 +49,141 @@ interface TransitMapProps {
   children?: React.ReactNode;
 }
 
-// Controller component to smoothly pan to coordinates without shaking or zoom bouncing
+// Controller component to smoothly pan & track coordinates without shaking or zoom bouncing
 function MapController({ 
   targetCoord, 
   zoomLevel,
   panKey,
+  onUserDrag,
 }: { 
   targetCoord: [number, number] | null; 
   zoomLevel?: number;
   panKey?: number;
+  onUserDrag?: () => void;
 }) {
   const map = useMap();
 
   useEffect(() => {
+    if (!onUserDrag) return;
+    map.on('dragstart', onUserDrag);
+    return () => {
+      map.off('dragstart', onUserDrag);
+    };
+  }, [map, onUserDrag]);
+
+  useEffect(() => {
     if (!targetCoord) return;
 
-    // Stop any pending Leaflet animations so they don't fight and cause shaking
     map.stop();
 
     const currentCenter = map.getCenter();
+    const currentZoom = map.getZoom();
     const distMeters = map.distance(currentCenter, L.latLng(targetCoord[0], targetCoord[1]));
+    const needsZoom = typeof zoomLevel === 'number' && currentZoom < zoomLevel;
 
-    // If already centered near target, do nothing
-    if (distMeters < 15) return;
+    if (!needsZoom && distMeters < 2) return;
 
-    // Smooth gentle pan without parabolic fly zoom bounce
-    map.panTo(targetCoord, {
-      animate: true,
-      duration: 0.6,
-      easeLinearity: 0.2,
-    });
+    if (needsZoom) {
+      map.setView(targetCoord, zoomLevel, { animate: true, duration: 0.6 });
+    } else {
+      map.panTo(targetCoord, {
+        animate: true,
+        duration: 0.65,
+        easeLinearity: 0.25,
+      });
+    }
   }, [targetCoord, zoomLevel, panKey, map]);
 
   return null;
+}
+
+// Smoothly interpolates live jeepney GPS coordinates so the vehicle glides across the map
+function SmoothJeepneyMarker({
+  position,
+  icon,
+  zIndexOffset,
+  onClick,
+  children,
+}: {
+  position: [number, number];
+  icon: L.DivIcon;
+  zIndexOffset: number;
+  onClick?: () => void;
+  children?: React.ReactNode;
+}) {
+  const markerRef = useRef<L.Marker | null>(null);
+  const currentPosRef = useRef<[number, number]>(position);
+  const initialPosRef = useRef<[number, number]>(position);
+  const animFrameRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    const marker = markerRef.current;
+    const [targetLat, targetLng] = position;
+    const [startLat, startLng] = currentPosRef.current;
+
+    if (!marker) {
+      currentPosRef.current = [targetLat, targetLng];
+      return;
+    }
+
+    const deltaLat = targetLat - startLat;
+    const deltaLng = targetLng - startLng;
+    const approxDistDeg = Math.hypot(deltaLat, deltaLng);
+
+    if (approxDistDeg < 0.000001) return;
+
+    if (animFrameRef.current !== null) {
+      cancelAnimationFrame(animFrameRef.current);
+      animFrameRef.current = null;
+    }
+
+    // Large teleport (> ~2 km, e.g. initial GPS lock) snaps immediately
+    if (approxDistDeg > 0.02) {
+      currentPosRef.current = [targetLat, targetLng];
+      marker.setLatLng([targetLat, targetLng]);
+      return;
+    }
+
+    const durationMs = 850;
+    const startTime = performance.now();
+
+    const step = (now: number) => {
+      const t = Math.min(1, (now - startTime) / durationMs);
+      const eased = 1 - Math.pow(1 - t, 3);
+      const nextLat = startLat + deltaLat * eased;
+      const nextLng = startLng + deltaLng * eased;
+      currentPosRef.current = [nextLat, nextLng];
+      marker.setLatLng([nextLat, nextLng]);
+      if (t < 1) {
+        animFrameRef.current = requestAnimationFrame(step);
+      } else {
+        animFrameRef.current = null;
+      }
+    };
+
+    animFrameRef.current = requestAnimationFrame(step);
+
+    return () => {
+      if (animFrameRef.current !== null) {
+        cancelAnimationFrame(animFrameRef.current);
+        animFrameRef.current = null;
+      }
+    };
+  }, [position[0], position[1]]);
+
+  return (
+    <Marker
+      ref={markerRef}
+      position={initialPosRef.current}
+      icon={icon}
+      zIndexOffset={zIndexOffset}
+      eventHandlers={{
+        click: () => onClick && onClick(),
+      }}
+    >
+      {children}
+    </Marker>
+  );
 }
 
 // Automatically recalculates Leaflet container dimensions and forces tile fill across all viewport widths
@@ -283,17 +385,34 @@ export const TransitMap: React.FC<TransitMapProps> = ({
     }
   }, [appTheme]);
 
-  // Watch for selected jeepney or explicit locate button clicks
+  // Watch for selected jeepney, explicit locate clicks, AND continuous live movement of tracked jeepney
   const [panKey, setPanKey] = useState(0);
+  const [targetZoom, setTargetZoom] = useState<number | undefined>(undefined);
+  const [isFollowingSelected, setIsFollowingSelected] = useState(false);
+
+  const selectedPuj = selectedJeepneyId
+    ? jeepneys.find(j => j.id === selectedJeepneyId)
+    : undefined;
+
+  // Explicit selection or Locate button click -> enable live follow & zoom in cleanly to street level
   useEffect(() => {
-    if (selectedJeepneyId) {
-      const puj = jeepneys.find(j => j.id === selectedJeepneyId);
-      if (puj) {
-        setTargetCoord([puj.currentLat, puj.currentLng]);
-        setPanKey(prev => prev + 1);
-      }
+    if (selectedJeepneyId && selectedPuj) {
+      setIsFollowingSelected(true);
+      setTargetCoord([selectedPuj.currentLat, selectedPuj.currentLng]);
+      setTargetZoom(16);
+      setPanKey(prev => prev + 1);
+    } else if (!selectedJeepneyId) {
+      setIsFollowingSelected(false);
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedJeepneyId, locateTrigger]);
+
+  // Continuously follow the tracked jeepney as its real-time GPS coordinates move
+  useEffect(() => {
+    if (!isFollowingSelected || !selectedPuj) return;
+    setTargetCoord([selectedPuj.currentLat, selectedPuj.currentLng]);
+    setTargetZoom(undefined);
+  }, [isFollowingSelected, selectedPuj?.id, selectedPuj?.currentLat, selectedPuj?.currentLng]);
 
   // Google Maps Red Teardrop Destination Pin for Alabang
   const createGoogleRedPin = (label: string) => {
@@ -720,7 +839,12 @@ export const TransitMap: React.FC<TransitMapProps> = ({
         zoomControl={false} // Disabled default Leaflet control for Google Maps controls
         style={{ height: '100%', width: '100%' }}
       >
-        <MapController targetCoord={targetCoord} panKey={panKey} />
+        <MapController
+          targetCoord={targetCoord}
+          zoomLevel={targetZoom}
+          panKey={panKey}
+          onUserDrag={() => setIsFollowingSelected(false)}
+        />
         <MapResizer />
         <ScaleControl position="bottomright" metric={true} imperial={false} />
         
@@ -901,22 +1025,21 @@ export const TransitMap: React.FC<TransitMapProps> = ({
           </Marker>
         ))}
 
-        {/* Live Jeepney Pucks (Elevated zIndexOffset and bay offset so terminal pins never cover online jeepneys) */}
+        {/* Live Jeepney Pucks (Smooth GPS glide animation; slight bay offset only when docked at terminal) */}
         {jeepneys.map((puj, idx) => {
-          const nearPlmun = Math.hypot(puj.currentLat - 14.38909, puj.currentLng - 121.02559) < 0.00035;
-          const nearAlabang = Math.hypot(puj.currentLat - 14.42076, puj.currentLng - 121.04357) < 0.00035;
+          const isDocked = puj.status === 'at_terminal';
+          const nearPlmun = isDocked && Math.hypot(puj.currentLat - 14.38909, puj.currentLng - 121.02559) < 0.00035;
+          const nearAlabang = isDocked && Math.hypot(puj.currentLat - 14.42076, puj.currentLng - 121.04357) < 0.00035;
           const displayLat = nearPlmun || nearAlabang ? puj.currentLat + 0.00028 : puj.currentLat;
           const displayLng = nearPlmun || nearAlabang ? puj.currentLng + 0.00038 + (idx % 3) * 0.00022 : puj.currentLng;
 
           return (
-          <Marker
+          <SmoothJeepneyMarker
             key={puj.id}
             position={[displayLat, displayLng]}
             icon={getGoogleJeepneyPuck(puj, puj.id === selectedJeepneyId)}
             zIndexOffset={puj.id === selectedJeepneyId ? 2500 : 1500}
-            eventHandlers={{
-              click: () => onSelectJeepney && onSelectJeepney(puj),
-            }}
+            onClick={() => onSelectJeepney && onSelectJeepney(puj)}
           >
             <Popup className="google-maps-popup" autoPan={false}>
               <div className="p-3 w-64 text-gray-800 dark:text-gray-100">
@@ -977,7 +1100,7 @@ export const TransitMap: React.FC<TransitMapProps> = ({
                 </button>
               </div>
             </Popup>
-          </Marker>
+          </SmoothJeepneyMarker>
           );
         })}
       </MapContainer>
